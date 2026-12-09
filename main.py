@@ -1,4 +1,5 @@
 import argparse
+import os
 import struct
 import time
 from threading import Thread
@@ -8,6 +9,12 @@ import vgamepad as vg
 
 parser = argparse.ArgumentParser(description='DJI Mavic 3 RC231, RC-N1)')
 parser.add_argument('-p', '--port', help='RC Serial Port', default="COM9")
+parser.add_argument('-l', '--log', action='store_true', help='Write a timing log (CSV) into the logs folder, for diagnosing stutter')
+# Defaults 16 / 0.5 were picked by replaying a recorded flight: about as close to the real
+# stick position as the raw 25 ms steps, but roughly 8x smoother.
+parser.add_argument('-s', '--smooth', type=float, default=16.0, help='Smoothing time in ms: glide between the 25 ms steps of the RC (default 16, 0 = off)')
+parser.add_argument('-P', '--predict', type=float, default=0.5, help='Prediction 0..1: aim ahead of the last reported position to make up for the delay of smoothing (default 0.5, 0 = off)')
+parser.add_argument('--test-deadzone', action='store_true', help='Measure the dead zone of the game around stick centre (see the comment above DeadzoneTest)')
 
 args = parser.parse_args()
 gamepad = vg.VX360Gamepad()
@@ -126,6 +133,7 @@ def send_duml(s, source, target, cmd_type, cmd_set, cmd_id, payload = None):
 
 print('app version: 3.0.0\n')
 # Open serial.
+s = None
 try:
 
     result = []
@@ -141,11 +149,16 @@ try:
             else:
                 print("skip")
             result.append(port)
-        except (OSError, serial.SerialException):
-            pass
+        except (OSError, serial.SerialException) as e:
+            print('Could not open', port.name, '-', e)
 
 except serial.SerialException as e:
     print('Could not open serial port:', e)
+    exit(1)
+
+if s is None:
+    print('\nRC not found or its serial port is busy.')
+    print('Power on the RC, connect it via the bottom USB-C port and close DJI Assistant 2.')
     exit(1)
 
 # Stylistic: Newline for spacing.
@@ -157,92 +170,318 @@ print('* Telegram: https://t.me/DJI_RC_N1_SIMULATOR_FLY_DC   *\n')
 print('* Donate: https://www.buymeacoffee.com/ivanyakymenko  *\n')
 print('*******************************************************\n')
 
-# Process input (min 364, center 1024, max 1684) -> (min 0, center 16384, max 32768)
+# Process input (min 364, center 1024, max 1684) -> (min -32768, center 0, max 32767)
 def parseInput(input, name):
     output = (int.from_bytes(input, byteorder='little') - 1024) * 2 * 4096 // 165
     if output >= 32768:
         output = 32767
-
-#    print(output, "test")
+    if output < -32768:
+        output = -32768
 
     return output
 
-st = {"rh": 0, "rv": 0, "lh": 0, "lv": 0}
+# Read one DUML packet from the RC.
+# Returns None on timeout or when the packet is damaged (bad header / checksum).
+def read_packet(s):
+    # skip everything up to the packet start byte
+    while True:
+        b = s.read(1)
+        if len(b) == 0:
+            return None
+        if b[0] == 0x55:
+            break
 
-def threaded_function():
-    while(True):
-        time.sleep(0.1)
-        #print("working ...")
-        gamepad.left_joystick(int(st["lh"]), int(st["lv"]))
-        gamepad.right_joystick(int(st["rh"]), int(st["rv"]))
-        if camera > 32000:
-            gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y) #restart race
-        if camera < -32000:
-            gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_B) #recover drone
-        if camera == 0:
-            gamepad.release_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y)
-            gamepad.release_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_B)
-        gamepad.update()
+    hdr = s.read(3)  # length + protocol version (2 bytes), header checksum (1 byte)
+    if len(hdr) < 3:
+        return None
+    packet = b'\x55' + hdr
+    if calc_pkt55_hdr_checksum(0x77, packet, 3) != packet[3]:
+        return None
 
-thread = Thread(target = threaded_function, args = ())
-thread.start()
-#thread.join()
+    pl = struct.unpack('<H', hdr[0:2])[0] & 0b0000001111111111
+    if pl < 13:
+        return None
+    body = s.read(pl - 4)
+    if len(body) < pl - 4:
+        return None
+    packet += body
+    if calc_checksum(packet, pl - 2) != struct.unpack('<H', packet[-2:])[0]:
+        return None
+
+    return packet
+
+def apply_to_gamepad(lh, lv, rh, rv, camera):
+    gamepad.left_joystick(lh, lv)
+    gamepad.right_joystick(rh, rv)
+    if camera > 32000:
+        gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y) #restart race
+    if camera < -32000:
+        gamepad.press_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_B) #recover drone
+    if camera == 0:
+        gamepad.release_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y)
+        gamepad.release_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_B)
+    gamepad.update()
+
+# Smoothing (--smooth, in milliseconds; 0 = off).
+# The RC only changes its stick values every 25 ms (40 Hz), so the game would see the
+# sticks move in steps. With smoothing on, this thread glides from the previous position
+# to the new one over SMOOTH ms and feeds the gamepad about 500 times per second.
+# Cost: the sticks lag by about half of SMOOTH on average.
+#
+# Prediction (--predict, 0..1; needs smoothing on). Plain smoothing always arrives one
+# 25 ms step late. With prediction the output does not aim at the position the RC just
+# reported, but at where the stick will be one step later if it keeps moving the same way.
+# 1 = full compensation of the delay, 0 = off. Cost: a short overshoot when the stick
+# stops or reverses abruptly.
+OUTPUT_PERIOD = 0.002
+latest = None  # (arrival time, (lh, lv, rh, rv, camera)); replaced as a whole by the main loop
+
+class Smoother:
+    TICK = 0.025        # the RC produces a new stick position every 25 ms
+    HOLD = 2.2 * TICK   # no new position for this long = the stick has stopped
+
+    def __init__(self, ramp, predict):
+        self.ramp = ramp          # seconds to glide to a new target
+        self.predict = predict    # 0..1, share of the expected movement during the next step
+        self.sample = None        # last position reported by the RC (4 axes)
+        self.sample_t = 0.0
+        self.start = self.target = self.out = None
+        self.t0 = 0.0
+        self.settled = True       # False while the target still contains a prediction
+
+    def on_sample(self, t, vals):
+        if self.sample is None:
+            self.start = self.target = self.out = tuple(float(v) for v in vals)
+        else:
+            self.out = self._glide(t)
+            # speed of each axis since the previous position; positions normally come
+            # 25 ms apart, a longer gap means the stick rested or one step went missing
+            dt = min(max(t - self.sample_t, self.TICK), 2 * self.TICK)
+            lead = self.predict * self.TICK / dt
+            self.target = tuple(max(-32768.0, min(32767.0, v + (v - p) * lead))
+                                for v, p in zip(vals, self.sample))
+            self.start = self.out
+            self.t0 = t
+            self.settled = self.target == tuple(float(v) for v in vals)
+        self.sample = vals
+        self.sample_t = t
+
+    def output(self, t):
+        if not self.settled and t - self.sample_t > self.HOLD:
+            # the stick stopped: give up the prediction and glide to the real position
+            self.start = self._glide(t)
+            self.target = tuple(float(v) for v in self.sample)
+            self.t0 = t
+            self.settled = True
+        self.out = self._glide(t)
+        return self.out
+
+    def _glide(self, t):
+        k = (t - self.t0) / self.ramp
+        if k >= 1.0:
+            return self.target
+        if k <= 0.0:
+            return self.start
+        return tuple(a + (b - a) * k for a, b in zip(self.start, self.target))
+
+def smoothing_thread():
+    sm = Smoother(args.smooth / 1000.0, args.predict)
+    seen = None
+    camera = 0
+    sent = None
+    next_t = time.perf_counter()
+    while True:
+        next_t += OUTPUT_PERIOD
+        delay = next_t - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_t = time.perf_counter()  # running late: do not try to catch up
+
+        cur = latest
+        if cur is None:
+            continue
+        if cur is not seen:
+            # new position from the RC
+            seen = cur
+            sm.on_sample(cur[0], cur[1][0:4])
+            camera = cur[1][4]
+
+        out = sm.output(time.perf_counter())
+        state = (round(out[0]), round(out[1]), round(out[2]), round(out[3]), camera)
+        if state != sent:
+            sent = state
+            apply_to_gamepad(*state)
+
+# Dead zone test (--test-deadzone): finds out whether the game ignores small stick
+# movements around the centre.
+#   1. Take off, move the right stick at least once, then hover and let go of the
+#      right stick. After 3 s there is one beep.
+#   2. The script now feeds a slowly growing roll (1 % of full stick per second) to the
+#      game instead of the real right stick. Left stick (throttle, yaw) stays yours.
+#   3. As soon as the drone starts to roll, flick the real right stick to any side.
+#      Two beeps = recorded. Let the stick go; the next run starts by itself.
+#   4. After DeadzoneTest.RUNS runs there are three beeps and the results are written to
+#      logs/deadzone_test.txt. The script then works normally again (without smoothing).
+def beep(count):
+    def run():
+        import winsound
+        for _ in range(count):
+            winsound.Beep(1200, 150)
+            time.sleep(0.12)
+    Thread(target=run, daemon=True).start()
+
+class DeadzoneTest:
+    RATE = 1.0      # percent of full stick per second
+    LIMIT = 40.0    # give up at this many percent
+    RUNS = 3
+    CENTRE = 3300   # about 10 %: the right stick counts as released below this
+    FLICK = 16000   # about 50 %: the right stick counts as flicked above this
+
+    def __init__(self, result_path):
+        self.result_path = result_path
+        self.phase = 'wait'
+        self.armed = False
+        self.calm_since = None
+        self.t0 = 0.0
+        self.results = []
+        self.finished = False
+        self.done = False
+        with open(self.result_path, 'w') as f:
+            f.write('started\n')
+
+    def step(self, now, lh, lv, rh, rv):
+        if self.done:
+            return lh, lv, rh, rv
+        released = abs(rh) < self.CENTRE and abs(rv) < self.CENTRE
+
+        if self.phase == 'wait':
+            # normal flying; a run starts once the right stick has been used at least
+            # once (so the drone is in the air) and then left alone for 3 s
+            if not released:
+                self.armed = True
+                self.calm_since = None
+            elif self.armed:
+                if self.calm_since is None:
+                    self.calm_since = now
+                elif now - self.calm_since >= 3.0:
+                    self.phase = 'ramp'
+                    self.t0 = now
+                    beep(1)
+            return lh, lv, rh, rv
+
+        if self.phase == 'ramp':
+            level = (now - self.t0) * self.RATE
+            flicked = abs(rh) > self.FLICK or abs(rv) > self.FLICK
+            if flicked or level >= self.LIMIT:
+                self.results.append(round(level, 1) if flicked else None)
+                print('Dead zone test run', len(self.results), ':',
+                      ('%.1f %%' % level) if flicked else 'no reaction up to %d %%' % self.LIMIT)
+                with open(self.result_path, 'a') as f:
+                    f.write('run %d: %s\n' % (len(self.results), ('%.1f' % level) if flicked else 'none'))
+                self.phase = 'release'
+                if len(self.results) >= self.RUNS:
+                    self.finished = True
+                    with open(self.result_path, 'a') as f:
+                        f.write('done\n')
+                    beep(3)
+                else:
+                    beep(2)
+                return lh, lv, 0, 0
+            return lh, lv, int(level / 100.0 * 32767), 0
+
+        # 'release': keep the flick away from the game until the stick is back at centre
+        if released:
+            self.phase = 'wait'
+            self.calm_since = None
+            if self.finished:
+                self.done = True
+                print('Dead zone test finished:', self.results)
+        return lh, lv, 0, 0
+
+dz_test = None
+if args.test_deadzone:
+    args.smooth = 0  # the test feeds the gamepad directly
+    _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+    os.makedirs(_log_dir, exist_ok=True)
+    dz_test = DeadzoneTest(os.path.join(_log_dir, 'deadzone_test.txt'))
+    print('DEAD ZONE TEST: hover, let go of the right stick, wait for the beep,')
+    print('then flick the right stick as soon as the drone starts to roll.\n')
+
+if args.smooth > 0:
+    Thread(target=smoothing_thread, daemon=True).start()
+    print('Smoothing:', args.smooth, 'ms, prediction:', args.predict, '\n')
+else:
+    print('Smoothing: off\n')
+
+last_state = None
+
+# Optional timing log (--log): one CSV row per stick packet, for diagnosing stutter.
+# Nothing is printed to the console inside the loop on purpose: a console write can
+# block the whole loop (e.g. when text is selected in the terminal window).
+log = None
+if args.log:
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, time.strftime('rc_%Y%m%d_%H%M%S.csv'))
+    log = open(log_path, 'w')
+    # changed: 1 = values changed and were sent to the gamepad, 0 = same as before,
+    #          -1 = no valid packet arrived (timeout or damaged packet)
+    log.write('t_ms,lh,lv,rh,rv,cam,changed,update_ms\n')
+    print('Timing log:', log_path, '\n')
+t_start = time.perf_counter()
+last_flush = t_start
 
 try:
+    # never block forever: if the RC stays silent, the request is simply sent again
+    s.timeout = 0.1
+
     # enable simulator mode for RC (without this stick positions are sent very slow by RC)
     send_duml(s, 0x0a, 0x06, 0x40, 0x06, 0x24, bytearray.fromhex('01'))
 
     while True:
 
-        #time.sleep(0.1)
-        # read channel values
+        # read channel values (the RC answers about 230 times per second)
         send_duml(s, 0x0a, 0x06, 0x40, 0x06, 0x01, bytearray.fromhex(''))
-        #s.write(bytearray.fromhex('55 0d 04 33 0a 06 eb 34 40 06 01 74 24'))
-        # Don't write to a new line every time.
-#        print('\rPinged. ', end='')
+        data = read_packet(s)
+        now = time.perf_counter()
 
-        # read duml
-        buffer = bytearray.fromhex('')
-        while True:
-            b = s.read(1)
-            if b == bytearray.fromhex('55'):
-                buffer.extend(b)
-                ph = s.read(2)
-                buffer.extend(ph)
-                ph = struct.unpack('<H', ph)[0]
-                pl = 0b0000001111111111 & ph
-                pv = 0b1111110000000000 & ph
-                pv = pv >> 10
-                pc = s.read(1)
-                buffer.extend(pc)
-                pd = s.read(pl - 4)
-                buffer.extend(pd)
-                break
+        # Reverse-engineered. Stick positions are the reply to cmd set 0x06 / cmd id 0x01,
+        # always 38 bytes long. Everything else the RC sends is ignored.
+        if data is None or len(data) != 38 or data[9] != 0x06 or data[10] != 0x01:
+            if log is not None and data is None:
+                log.write('%.2f,,,,,,-1,\n' % ((now - t_start) * 1000))
+            continue
+
+        rh = parseInput(data[13:15], 'rh')
+        rv = parseInput(data[16:18], 'rv')
+        lv = parseInput(data[19:21], 'lv')
+        lh = parseInput(data[22:24], 'lh')
+        camera = parseInput(data[25:27], 'cam')
+
+        if dz_test is not None:
+            lh, lv, rh, rv = dz_test.step(now, lh, lv, rh, rv)
+
+        state = (lh, lv, rh, rv, camera)
+        changed = state != last_state
+        update_ms = 0.0
+
+        if changed:
+            last_state = state
+
+            if args.smooth > 0:
+                # hand the new position to the smoothing thread
+                latest = (now, state)
             else:
-                break
-        data = buffer
-#        print(' '.join(format(x, '02x') for x in data))
-#        time.sleep(0.5)
+                # no smoothing: push every change to the virtual gamepad right away
+                apply_to_gamepad(*state)
+                update_ms = (time.perf_counter() - now) * 1000
 
-        # Reverse-engineered. Controller input seems to always be len 38.
-        if len(data) == 38:
-            # Reverse-engineered
-            st["rh"] = parseInput(data[13:15], 'lv')
-            st["rv"] = parseInput(data[16:18], 'lh')
-
-            st["lv"] = parseInput(data[19:21], 'rv')
-            st["lh"] = parseInput(data[22:24], 'rh')
-
-            camera = parseInput(data[25:27], 'cam')
-
-            #print(data)
-            #with uinput.Device(events) as device:
-            #time.sleep(1)
-        #else:
-            # print(len(data))
-
-            # Log to console.
-            #print('L: H{0:06d},V{1:06d}; R: H{2:06d},V{3:06d}, CAM: {4:06d}\n'.format(left_horizontal, left_vertical, right_horizontal, right_vertical, camera), end='')
+        if log is not None:
+            log.write('%.2f,%d,%d,%d,%d,%d,%d,%.2f\n' % ((now - t_start) * 1000, lh, lv, rh, rv, camera, changed, update_ms))
+            if now - last_flush > 1.0:
+                log.flush()
+                last_flush = now
 except serial.SerialException as e:
     # Stylistic: Newline to stop data update and spacing.
     print('\n\nCould not read/write:', e)
