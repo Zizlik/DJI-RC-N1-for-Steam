@@ -1,14 +1,18 @@
 import argparse
+import atexit
+import ctypes
 import os
+import re
+import shutil
 import struct
+import sys
 import time
 from threading import Thread
 
-import serial.tools.list_ports
-import vgamepad as vg
+VERSION = '3.1.0'
 
-parser = argparse.ArgumentParser(description='DJI Mavic 3 RC231, RC-N1)')
-parser.add_argument('-p', '--port', help='RC Serial Port', default="COM9")
+parser = argparse.ArgumentParser(description='Use a DJI RC-N1 (RC231) remote controller as an Xbox 360 gamepad for simulators')
+parser.add_argument('-p', '--port', default=None, help='Serial port of the RC, e.g. COM4 (default: found automatically)')
 parser.add_argument('-l', '--log', action='store_true', help='Write a timing log (CSV) into the logs folder, for diagnosing stutter')
 # Defaults 16 / 0.5 were picked by replaying a recorded flight: about as close to the real
 # stick position as the raw 25 ms steps, but roughly 8x smoother.
@@ -16,15 +20,171 @@ parser.add_argument('-s', '--smooth', type=float, default=16.0, help='Smoothing 
 parser.add_argument('-P', '--predict', type=float, default=0.5, help='Prediction 0..1: aim ahead of the last reported position to make up for the delay of smoothing (default 0.5, 0 = off)')
 parser.add_argument('--test-deadzone', action='store_true', help='Measure the dead zone of the game around stick centre (see the comment above DeadzoneTest)')
 
-args = parser.parse_args()
-gamepad = vg.VX360Gamepad()
-camera = 0
+parser.add_argument('--lang', choices=('cs', 'en'), default=None, help='Language of the window (default: Czech on a Czech Windows, otherwise English)')
+parser.add_argument('--plain', action='store_true', help='Plain text output: no colours and no live stick display')
 
-events = (
-    gamepad.left_trigger,
-    gamepad.left_joystick(-16384, 16384),
-    gamepad.right_joystick(-16384, 16384),
-    )
+args = parser.parse_args()
+
+# ---------------------------------------------------------------------------
+# Language, colours and texts of the window
+def system_language():
+    try:
+        # primary language of the Windows user interface; 0x05 = Czech
+        return 'cs' if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff) == 0x05 else 'en'
+    except Exception:
+        return 'en'
+
+LANG = args.lang or system_language()
+
+TEXTS = {
+    # key: (English, Czech)
+    'gamepad':        ('Virtual gamepad', 'Virtuální gamepad'),
+    'gamepad_ok':     ('ready (Xbox 360)', 'připraven (Xbox 360)'),
+    'rc':             ('RC-N1 controller', 'Ovladač RC-N1'),
+    'smoothing':      ('Smoothing', 'Vyhlazení'),
+    'smooth_on':      ('%s ms, prediction %s', '%s ms, předvídání %s'),
+    'smooth_off':     ('off', 'vypnuto'),
+    'left':           ('Left stick', 'Levá páčka'),
+    'right':          ('Right stick', 'Pravá páčka'),
+    'wheel':          ('Camera wheel', 'Kolečko kamery'),
+    'wheel_note':     ('gamepad buttons', 'tlačítka gamepadu'),
+    # state of the RC (at most 40 characters)
+    'search':         ('looking for the controller', 'hledám ovladač'),
+    'driver':         ('DJI device without a "For Protocol" port', 'zařízení DJI bez portu „For Protocol“'),
+    'busy':           ('port %s is used by another program', 'port %s používá jiný program'),
+    'error':          ('cannot open port %s', 'port %s nejde otevřít'),
+    'opening':        ('connecting on %s', 'připojuji se na %s'),
+    'connected':      ('connected on %s', 'připojen na %s'),
+    'rate':           ('%d reads/s', '%d čtení/s'),
+    'silent':         ('%s does not answer', '%s neodpovídá'),
+    # what to do in each state (two lines, at most 64 characters each)
+    'hint_search':    (('Power on the RC-N1 and plug its bottom USB-C port into the PC.',
+                        'First time? Install DJI Assistant 2 (USB driver) and close it.'),
+                       ('Zapni RC-N1 a připoj ho k PC spodním USB-C konektorem.',
+                        'Poprvé? Nainstaluj DJI Assistant 2 (ovladač USB) a zavři ho.')),
+    'hint_driver':    (('USB driver from DJI Assistant 2 (Consumer Drones) is missing.',
+                        'Install it, close it and plug the RC-N1 in again (bottom USB-C).'),
+                       ('Chybí ovladač USB z programu DJI Assistant 2 (Consumer Drones).',
+                        'Nainstaluj ho, zavři a připoj RC-N1 znovu spodním USB-C.')),
+    'hint_busy':      (('DJI Assistant 2 is probably running. Close it,',
+                        'the connection is then made automatically.'),
+                       ('Nejspíš běží DJI Assistant 2. Zavři ho,',
+                        'připojím se pak sám.')),
+    'hint_error':     ('Trying again every second.', 'Zkouším to znovu každou sekundu.'),
+    'hint_opening':   (('Waiting for the first answer of the controller.', ''),
+                       ('Čekám na první odpověď ovladače.', '')),
+    'hint_silent':    (('The port is open, but the controller does not answer.',
+                        'Switch it off and on and plug it in again (bottom USB-C).'),
+                       ('Port je otevřený, ale ovladač neodpovídá.',
+                        'Vypni ho, zapni a připoj znovu spodním USB-C.')),
+    'hint_connected': (('Keep this window open and start your simulator. Quit: Ctrl+C.',
+                        'Before flying the real drone, switch the controller off and on.'),
+                       ('Nech tohle okno otevřené a spusť simulátor. Konec: Ctrl+C.',
+                        'Před letem s dronem ovladač vypni a znovu zapni.')),
+    'dz_intro':       (('DEAD ZONE TEST: take off, move the right stick once, then hover',
+                        'and let it go. After the beep the drone slowly starts to roll:',
+                        'flick the right stick as soon as you see it. Repeats 3 times.'),
+                       ('TEST MRTVÉ ZÓNY: vzlétni, jednou pohni pravou páčkou, pak drž dron',
+                        've visu a páčku pusť. Po pípnutí se dron začne pomalu naklánět:',
+                        'jakmile to uvidíš, cvakni pravou páčkou. Opakuje se třikrát.')),
+    'log':            ('Timing log:', 'Záznam časování:'),
+    'stopped':        ('Stopped.', 'Ukončeno.'),
+    'credit_project': ('Original project: https://t.me/DJI_RC_N1_SIMULATOR_FLY_DC',
+                       'Původní projekt: https://t.me/DJI_RC_N1_SIMULATOR_FLY_DC'),
+    'credit_donate':  ('Donate to its author: https://www.buymeacoffee.com/ivanyakymenko',
+                       'Podpoř jeho autora: https://www.buymeacoffee.com/ivanyakymenko'),
+    'no_pyserial':    ('The Python package "pyserial" is missing. Install it with:',
+                       'Chybí balíček Pythonu „pyserial“. Nainstaluj ho příkazem:'),
+    'no_vgamepad':    ('The Python package "vgamepad" is missing. Install it with:',
+                       'Chybí balíček Pythonu „vgamepad“. Nainstaluj ho příkazem:'),
+    'no_vigem':       ('The ViGEmBus driver for the virtual gamepad is not installed.',
+                       'Není nainstalovaný ovladač ViGEmBus pro virtuální gamepad.'),
+    'no_vigem_hint':  ('Install it and start this program again:',
+                       'Nainstaluj ho a spusť tenhle program znovu:'),
+    'gamepad_failed': ('The virtual gamepad could not be created:',
+                       'Virtuální gamepad se nepodařilo vytvořit:'),
+}
+
+def tr(key):
+    english, czech = TEXTS[key]
+    return czech if LANG == 'cs' else english
+
+# True when the window understands colours and cursor movement and is big enough for
+# the live panel. Otherwise the program prints plain lines.
+def enable_ansi():
+    if args.plain or not sys.stdout.isatty():
+        return False
+    size = shutil.get_terminal_size((80, 24))
+    if size.columns < 68 or size.lines < 24:
+        return False
+    if os.name != 'nt':
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel32.GetStdHandle(-11))
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+try:
+    # box characters and Czech letters must not crash the program when the output is redirected
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+ANSI = enable_ansi()
+GREEN, YELLOW, RED, CYAN, DIM, BOLD = '92', '93', '91', '96', '90', '1'
+
+def paint(text, colour):
+    return '\x1b[%sm%s\x1b[0m' % (colour, text) if ANSI else text
+
+def print_header():
+    title = 'DJI RC-N1  ►  Xbox 360 gamepad'
+    version = 'v' + VERSION
+    print()
+    if ANSI:
+        inner = 62
+        gap = ' ' * (inner - 4 - len(title) - len(version))
+        sys.stdout.write('\x1b]0;DJI RC-N1 - gamepad\x07')  # window title
+        print('  ' + paint('┌' + '─' * inner + '┐', CYAN))
+        print('  ' + paint('│', CYAN) + '  ' + paint(title, BOLD) + gap + paint(version, DIM) + '  ' + paint('│', CYAN))
+        print('  ' + paint('└' + '─' * inner + '┘', CYAN))
+    else:
+        print('   %s  %s' % (title, version))
+    print('   ' + paint(tr('credit_project'), DIM))
+    print('   ' + paint(tr('credit_donate'), DIM))
+    sys.stdout.flush()
+
+# Prints an error (first line in red) and ends the program.
+def fail(*lines):
+    print()
+    print('   ' + paint(lines[0], RED))
+    for line in lines[1:]:
+        print('   ' + line)
+    print()
+    sys.exit(1)
+
+print_header()
+
+# Third-party packages and the virtual gamepad, with a readable message when one is missing
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:
+    fail(tr('no_pyserial'), '    pip install -r requirements.txt')
+try:
+    import vgamepad as vg
+    gamepad = vg.VX360Gamepad()
+except ImportError:
+    fail(tr('no_vgamepad'), '    pip install -r requirements.txt')
+except Exception as e:
+    if 'BUS_NOT_FOUND' in str(e):
+        fail(tr('no_vigem'), tr('no_vigem_hint'), '    https://github.com/nefarius/ViGEmBus/releases')
+    fail(tr('gamepad_failed'), '    ' + str(e))
 
 gamepad.reset()
 time.sleep(1)
@@ -130,45 +290,6 @@ def send_duml(s, source, target, cmd_type, cmd_set, cmd_id, payload = None):
     #print(' '.join(format(x, '02x') for x in packet))
 
     sequence_number += 1
-
-print('app version: 3.0.0\n')
-# Open serial.
-s = None
-try:
-
-    result = []
-    ports = serial.tools.list_ports.comports(True)
-
-    for port in ports:
-        try:
-            print(port.description)
-            if port.description.find("For Protocol") != -1:
-                print("found DJI USB VCOM For Protocol")
-                s = serial.Serial(port=port.name, baudrate=115200)
-                print('Opened serial port:', s.name)
-            else:
-                print("skip")
-            result.append(port)
-        except (OSError, serial.SerialException) as e:
-            print('Could not open', port.name, '-', e)
-
-except serial.SerialException as e:
-    print('Could not open serial port:', e)
-    exit(1)
-
-if s is None:
-    print('\nRC not found or its serial port is busy.')
-    print('Power on the RC, connect it via the bottom USB-C port and close DJI Assistant 2.')
-    exit(1)
-
-# Stylistic: Newline for spacing.
-print('\nDji RC231 emulation started...\n')
-print('\nClose terminal to stop\n')
-
-print('*******************************************************\n')
-print('* Telegram: https://t.me/DJI_RC_N1_SIMULATOR_FLY_DC   *\n')
-print('* Donate: https://www.buymeacoffee.com/ivanyakymenko  *\n')
-print('*******************************************************\n')
 
 # Process input (min 364, center 1024, max 1684) -> (min -32768, center 0, max 32767)
 def parseInput(input, name):
@@ -399,22 +520,191 @@ class DeadzoneTest:
                 print('Dead zone test finished:', self.results)
         return lh, lv, 0, 0
 
+# ---------------------------------------------------------------------------
+# Connection state: written by the main loop, read by the window.
+class Status:
+    def __init__(self):
+        self.state = 'search'   # search | driver | busy | error | opening | connected | silent
+        self.port = ''
+        self.detail = ''        # error text for the state 'error'
+        self.packets = 0        # stick packets received since the start
+        self.sticks = (0, 0, 0, 0, 0)
+
+status = Status()
+
+# Finding the RC. It shows up as two serial ports, "... USB VCOM For Protocol" and
+# "... USB VCOM For Debug". Only the protocol port is ever opened; nothing is sent to
+# any other port.
+PROTOCOL_PORT = 'For Protocol'
+DJI_USB_VENDOR = 0x2CA3
+
+# Returns (port name, None), or (None, state to show while the port is missing).
+def find_rc_port():
+    if args.port:
+        return args.port, None
+    ports = list(serial.tools.list_ports.comports())
+    for port in ports:
+        if PROTOCOL_PORT in (port.description or ''):
+            return port.device, None
+    if any(port.vid == DJI_USB_VENDOR for port in ports):
+        return None, 'driver'  # a DJI device is there, but without the driver of DJI Assistant 2
+    return None, 'search'
+
+# Waits until the RC is there and its port can be opened; returns the open port.
+def connect():
+    while True:
+        name, missing = find_rc_port()
+        if name is None:
+            status.state = missing
+        else:
+            status.port = name
+            try:
+                s = serial.Serial(port=name, baudrate=115200)
+                # never block forever: if the RC stays silent, the request is simply sent again
+                s.timeout = 0.1
+                if status.state != 'silent':
+                    status.state = 'opening'
+                return s
+            except (OSError, serial.SerialException) as e:
+                text = str(e)
+                # pyserial wraps the Windows error: "could not open port 'COM4': PermissionError(13, 'Access is denied.', ...)"
+                reason = re.search(r"\(\d+, '([^']+)'", text)
+                status.detail = reason.group(1) if reason else text
+                status.state = 'busy' if ('PermissionError' in text or 'denied' in text) else 'error'
+        time.sleep(1.0)
+
+# ---------------------------------------------------------------------------
+# The window: a status panel that is redrawn in place. It runs in its own thread, so a
+# slow or blocked console (for example while text is selected in the window) never holds
+# up the sticks.
+TRACK = '├' + '─' * 9 + '┼' + '─' * 9 + '┤'  # 21 cells, the centre is marked
+
+def number(value):
+    text = '%g' % value
+    return text.replace('.', ',') if LANG == 'cs' else text
+
+def smoothing_text():
+    if args.smooth > 0:
+        return tr('smooth_on') % (number(args.smooth), number(args.predict))
+    return tr('smooth_off')
+
+def row(colour, label, value):
+    return '   %s  %s%s' % (paint('●', colour), label.ljust(20), value)
+
+# Colour and text for the state of the RC; phase animates the dots while waiting.
+def rc_row(rate, phase):
+    state, port = status.state, status.port
+    dots = '.' * (1 + phase % 3)
+    if state == 'connected':
+        text = tr('connected') % port
+        if rate:
+            text += ' · ' + tr('rate') % rate
+        return GREEN, text
+    if state == 'search':
+        return YELLOW, tr('search') + ' ' + dots
+    if state == 'driver':
+        return YELLOW, tr('driver')
+    if state == 'busy':
+        return RED, tr('busy') % port
+    if state == 'error':
+        return RED, tr('error') % port
+    if state == 'silent':
+        return YELLOW, tr('silent') % port
+    return YELLOW, tr('opening') % port + ' ' + dots
+
+def hints():
+    state = status.state
+    if state == 'error':
+        return (status.detail, tr('hint_error'))
+    return tr('hint_' + state)
+
+# One stick axis, 30 characters wide: a track with a marker and the position in percent.
+def axis(arrow, value, active):
+    if not active:
+        return paint('%s %s' % (arrow, TRACK), DIM) + ' ' * 7
+    pos = max(0, min(20, int(round((value + 32768) / 65535.0 * 20))))
+    percent = max(-100, min(100, int(round(value / 327.67))))
+    text = ('%+d' % percent if percent else '0').rjust(4) + ' %'
+    return '%s %s%s%s %s' % (arrow, paint(TRACK[:pos], DIM), paint('█', CYAN), paint(TRACK[pos + 1:], DIM), text)
+
+def build_panel(rate, phase):
+    active = status.state == 'connected'
+    lh, lv, rh, rv, camera = status.sticks if active else (0, 0, 0, 0, 0)
+    colour, text = rc_row(rate, phase)
+    pressed = '30;102'  # black on green
+    lines = [
+        '',
+        row(GREEN, tr('gamepad'), tr('gamepad_ok')),
+        row(colour, tr('rc'), text if active else paint(text, colour)),
+        row(DIM, tr('smoothing'), smoothing_text()),
+        '',
+        '   ' + tr('left').ljust(33) + tr('right'),
+        '   ' + axis('↔', lh, active) + '   ' + axis('↔', rh, active),
+        '   ' + axis('↕', lv, active) + '   ' + axis('↕', rv, active),
+        '',
+        '   %s%s  %s   %s' % (tr('wheel').ljust(18),
+                             paint('[ B ]', pressed if camera < -32000 else DIM),
+                             paint('[ Y ]', pressed if camera > 32000 else DIM),
+                             paint(tr('wheel_note'), DIM)),
+        '',
+    ]
+    for hint in hints():
+        lines.append('   ' + (paint(hint[:64], DIM) if active else hint[:64]))
+    lines.append('')
+    return lines
+
+window_open = True
+
+def live_window():
+    shown = None
+    rate = 0
+    count = status.packets
+    since = time.perf_counter()
+    while window_open:
+        now = time.perf_counter()
+        if now - since >= 1.0:
+            packets = status.packets
+            rate = int(round((packets - count) / (now - since)))
+            count = packets
+            since = now
+        frame = build_panel(rate, int(now * 2))
+        if frame != shown:
+            # one write per frame; "\x1b[K" clears what is left of the old line
+            text = ''.join(line + '\x1b[K\n' for line in frame)
+            if shown is not None:
+                text = '\x1b[%dA' % len(frame) + text  # back up to the first line of the panel
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            shown = frame
+        time.sleep(1.0 / 15)
+
+# Without colours and cursor movement: one line whenever the state changes.
+def plain_window():
+    shown = None
+    while window_open:
+        key = (status.state, status.port)
+        if key != shown:
+            shown = key
+            print('   %s: %s' % (tr('rc'), rc_row(0, 2)[1]))
+            if key[0] != 'connected':
+                for hint in hints():
+                    if hint:
+                        print('      ' + hint)
+            sys.stdout.flush()
+        time.sleep(0.2)
+
 dz_test = None
 if args.test_deadzone:
     args.smooth = 0  # the test feeds the gamepad directly
     _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
     os.makedirs(_log_dir, exist_ok=True)
     dz_test = DeadzoneTest(os.path.join(_log_dir, 'deadzone_test.txt'))
-    print('DEAD ZONE TEST: hover, let go of the right stick, wait for the beep,')
-    print('then flick the right stick as soon as the drone starts to roll.\n')
+    print()
+    for line in tr('dz_intro'):
+        print('   ' + line)
 
 if args.smooth > 0:
     Thread(target=smoothing_thread, daemon=True).start()
-    print('Smoothing:', args.smooth, 'ms, prediction:', args.predict, '\n')
-else:
-    print('Smoothing: off\n')
-
-last_state = None
 
 # Optional timing log (--log): one CSV row per stick packet, for diagnosing stutter.
 # Nothing is printed to the console inside the loop on purpose: a console write can
@@ -428,13 +718,16 @@ if args.log:
     # changed: 1 = values changed and were sent to the gamepad, 0 = same as before,
     #          -1 = no valid packet arrived (timeout or damaged packet)
     log.write('t_ms,lh,lv,rh,rv,cam,changed,update_ms\n')
-    print('Timing log:', log_path, '\n')
+    print('   ' + tr('log'), log_path)
 t_start = time.perf_counter()
-last_flush = t_start
 
-try:
-    # never block forever: if the RC stays silent, the request is simply sent again
-    s.timeout = 0.1
+SILENCE = 3.0  # seconds without a stick packet before the connection is built up again
+
+# Polls the RC and feeds the gamepad until the connection breaks (SerialException).
+def pump(s):
+    global latest
+    last_state = None
+    last_valid = last_flush = time.perf_counter()
 
     # enable simulator mode for RC (without this stick positions are sent very slow by RC)
     send_duml(s, 0x0a, 0x06, 0x40, 0x06, 0x24, bytearray.fromhex('01'))
@@ -451,7 +744,14 @@ try:
         if data is None or len(data) != 38 or data[9] != 0x06 or data[10] != 0x01:
             if log is not None and data is None:
                 log.write('%.2f,,,,,,-1,\n' % ((now - t_start) * 1000))
+            if now - last_valid > SILENCE:
+                status.state = 'silent'
+                raise serial.SerialException('no answer from the RC')
             continue
+
+        last_valid = now
+        status.packets += 1
+        status.state = 'connected'
 
         rh = parseInput(data[13:15], 'rh')
         rv = parseInput(data[16:18], 'rv')
@@ -463,6 +763,7 @@ try:
             lh, lv, rh, rv = dz_test.step(now, lh, lv, rh, rv)
 
         state = (lh, lv, rh, rv, camera)
+        status.sticks = state
         changed = state != last_state
         update_ms = 0.0
 
@@ -482,13 +783,56 @@ try:
             if now - last_flush > 1.0:
                 log.flush()
                 last_flush = now
-except serial.SerialException as e:
-    # Stylistic: Newline to stop data update and spacing.
-    print('\n\nCould not read/write:', e)
-except KeyboardInterrupt:
-    # Stylistic: Newline to stop data update and spacing.
-    print('\n\nDetected keyboard interrupt.')
 
+# Lets go of the sticks for the game, so that a lost connection does not leave the drone
+# flying on with the last stick position.
+def centre_sticks():
+    global latest
+    status.sticks = (0, 0, 0, 0, 0)
+    if args.smooth > 0:
+        latest = (time.perf_counter(), (0, 0, 0, 0, 0))
+    else:
+        apply_to_gamepad(0, 0, 0, 0, 0)
+
+# first look for the RC, so the window does not open with "looking for the controller"
+# when the RC is already there
+_name, _missing = find_rc_port()
+status.port = _name or ''
+status.state = _missing or 'opening'
+
+LIVE = ANSI and not args.test_deadzone  # the dead zone test prints its own lines
+if LIVE:
+    sys.stdout.write('\x1b[?25l')  # hide the cursor while the panel is being redrawn
+    atexit.register(lambda: sys.stdout.write('\x1b[?25h'))
+else:
+    print()
+    print('   %s: %s' % (tr('gamepad'), tr('gamepad_ok')))
+    print('   %s: %s' % (tr('smoothing'), smoothing_text()))
+Thread(target=live_window if LIVE else plain_window, daemon=True).start()
+
+# Runs until the window is closed: when the RC is unplugged or switched off, the program
+# waits for it and connects again by itself.
+try:
+    while True:
+        s = connect()
+        try:
+            pump(s)
+        except (OSError, serial.SerialException):
+            pass
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+        centre_sticks()
+        if status.state != 'silent':
+            status.state = 'search'
+        time.sleep(0.5)
+except KeyboardInterrupt:
     pass
 
-print('Stopping.')
+window_open = False
+time.sleep(0.2)
+if log is not None:
+    log.close()
+print('\n   ' + tr('stopped'))
